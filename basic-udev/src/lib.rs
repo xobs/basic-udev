@@ -4,6 +4,7 @@ use std::{
     io::{BufRead, BufReader},
     os::unix::ffi::OsStringExt,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 pub struct Enumerator {
@@ -60,7 +61,9 @@ pub struct Device {
     subsystem: Option<String>,
     driver: Option<String>,
     devnode: Option<PathBuf>,
-    attributes: HashMap<String, OsString>,
+    /// The attribute files below `system_path`. Each one is read when its value is first needed,
+    /// because reading an attribute can have side effects in the driver.
+    attributes: HashMap<String, OnceLock<Option<OsString>>>,
     properties: HashMap<String, OsString>,
     parent: Option<Box<Device>>,
 }
@@ -137,7 +140,11 @@ impl Device {
         })
     }
 
-    fn update_attrs(path: &Path, base: &Path, attrs: &mut HashMap<String, OsString>) {
+    fn update_attrs(
+        path: &Path,
+        base: &Path,
+        attrs: &mut HashMap<String, OnceLock<Option<OsString>>>,
+    ) {
         let Ok(read_dir) = path.read_dir() else {
             return;
         };
@@ -174,14 +181,7 @@ impl Device {
                 else {
                     continue;
                 };
-                let Ok(mut value) = std::fs::read(entry_path) else {
-                    continue;
-                };
-                // String values seem to have an additional newline. Remove that.
-                if value.last() == Some(&b'\n') {
-                    value.pop();
-                }
-                attrs.insert(name, OsString::from_vec(value));
+                attrs.insert(name, OnceLock::new());
                 continue;
             }
         }
@@ -234,7 +234,10 @@ impl Device {
     }
 
     pub fn attribute_value(&self, key: &str) -> Option<&OsStr> {
-        self.attributes.get(key).map(|x| x.as_os_str())
+        self.attributes
+            .get(key)?
+            .get_or_init(|| read_attribute(&self.system_path.join(key)))
+            .as_deref()
     }
 
     pub fn devnode(&self) -> Option<&Path> {
@@ -243,5 +246,38 @@ impl Device {
 
     pub fn syspath(&self) -> &Path {
         self.system_path.as_path()
+    }
+}
+
+fn read_attribute(path: &Path) -> Option<OsString> {
+    let mut value = std::fs::read(path).ok()?;
+    // String values seem to have an additional newline. Remove that.
+    if value.last() == Some(&b'\n') {
+        value.pop();
+    }
+    Some(OsString::from_vec(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attributes_are_read_on_first_use() {
+        let dir = std::env::temp_dir().join(format!("basic-udev-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("uevent"), "").unwrap();
+        std::fs::write(dir.join("product"), "early\n").unwrap();
+
+        let device = Device::from_syspath(&dir).unwrap();
+
+        std::fs::write(dir.join("product"), "first use\n").unwrap();
+        assert_eq!(device.attribute_value("product").unwrap(), "first use");
+
+        std::fs::write(dir.join("product"), "too late\n").unwrap();
+        assert_eq!(device.attribute_value("product").unwrap(), "first use");
+        assert_eq!(device.attribute_value("missing"), None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
